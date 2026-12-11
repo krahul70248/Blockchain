@@ -1,8 +1,11 @@
 // src/App.jsx
 import React, { useState, useEffect } from 'react'
 import { ethers } from 'ethers'
+import { parseUint256 } from './uint256.js'
+import { checkContractNetwork } from './network.js'
 
-const CONTRACT_ADDRESS = '0x63eA0F7C1c0D7E59E41C09a13a625b9391152987'
+const CONTRACT_ADDRESS = import.meta.env.VITE_CONTRACT_ADDRESS
+const CHAIN_ID = import.meta.env.VITE_CHAIN_ID
 
 const ABI = [
   { "inputs": [{ "internalType": "uint256", "name": "_value", "type": "uint256" }], "name": "setValue", "outputs": [], "stateMutability": "nonpayable", "type": "function" },
@@ -26,7 +29,7 @@ export default function App() {
   useEffect(() => {
     if (typeof window !== 'undefined' && window.ethereum) {
       try {
-        const p = (ethers.BrowserProvider) ? new ethers.BrowserProvider(window.ethereum) : new ethers.providers.Web3Provider(window.ethereum)
+        const p = new ethers.BrowserProvider(window.ethereum)
         setProvider(p)
       } catch (err) {
         setStatus('Provider init error: ' + err.message)
@@ -55,6 +58,27 @@ export default function App() {
     })()
   }, [provider])
 
+  useEffect(() => {
+    const wallet = window.ethereum
+    if (!wallet?.on || !wallet?.removeListener) return
+    const resetAccount = () => {
+      setSigner(null)
+      setAccount(null)
+      setStatus('Wallet account changed; reconnect before writing')
+    }
+    const resetChain = () => {
+      resetAccount()
+      setValue('')
+      setProvider(new ethers.BrowserProvider(wallet))
+    }
+    wallet.on('accountsChanged', resetAccount)
+    wallet.on('chainChanged', resetChain)
+    return () => {
+      wallet.removeListener('accountsChanged', resetAccount)
+      wallet.removeListener('chainChanged', resetChain)
+    }
+  }, [])
+
   const connectWallet = async () => {
     if (!provider) return setStatus('No provider (install MetaMask)')
     try {
@@ -71,6 +95,7 @@ export default function App() {
   const fetchValue = async () => {
     if (!provider) return setStatus('Provider not initialized')
     try {
+      await checkContractNetwork(window.ethereum, CONTRACT_ADDRESS, CHAIN_ID)
       setStatus('Reading value...')
       const readContract = new ethers.Contract(CONTRACT_ADDRESS, ABI, provider)
       const v = await readContract.getValue()
@@ -83,11 +108,17 @@ export default function App() {
 
   const writeValue = async () => {
     if (!signer) return setStatus('Wallet not connected (signer missing)')
-    if (inputValue === '') return setStatus('Enter a value')
+    let parsedValue
     try {
+      parsedValue = parseUint256(inputValue)
+    } catch (err) {
+      return setStatus(err.message)
+    }
+    try {
+      await checkContractNetwork(window.ethereum, CONTRACT_ADDRESS, CHAIN_ID)
       setStatus('Sending transaction...')
       const writeContract = new ethers.Contract(CONTRACT_ADDRESS, ABI, signer)
-      const tx = await writeContract.setValue(BigInt(inputValue))
+      const tx = await writeContract.setValue(parsedValue)
       setStatus('Transaction sent: ' + tx.hash)
       await tx.wait()
       setStatus('Transaction confirmed')
@@ -99,14 +130,29 @@ export default function App() {
 
   useEffect(() => {
     if (!provider) return
-    const readContract = new ethers.Contract(CONTRACT_ADDRESS, ABI, provider)
-    const handler = (newValue, changedBy) => {
-      setValue(newValue.toString())
-      setStatus(`ValueChanged: ${newValue.toString()} by ${changedBy}`)
+    let active = true
+    let subscription
+    const handler = (newValue) => {
+      if (active) setValue(newValue.toString())
     }
-    readContract.on('ValueChanged', handler)
+    const start = async () => {
+      try {
+        await checkContractNetwork(window.ethereum, CONTRACT_ADDRESS, CHAIN_ID)
+        if (!active) return
+        const contract = new ethers.Contract(CONTRACT_ADDRESS, ABI, provider)
+        await contract.on('ValueChanged', handler)
+        if (!active) await contract.off('ValueChanged', handler)
+        else subscription = contract
+      } catch (err) {
+        if (active) setStatus(err.message)
+      }
+    }
+    start()
     return () => {
-      try { readContract.off('ValueChanged', handler) } catch (e) {}
+      active = false
+      subscription?.off('ValueChanged', handler).catch(() => {
+        // Wallet may already be disconnected.
+      })
     }
   }, [provider])
 
@@ -130,10 +176,10 @@ export default function App() {
           <div style={{ fontFamily: 'monospace', fontSize: 24 }}>{value === '' ? '—' : value}</div>
         </div>
         <div style={{ marginTop: 12 }}>
-          <input type="number" value={inputValue} onChange={e => setInputValue(e.target.value)} placeholder="new numeric value" />
+          <input type="text" inputMode="numeric" aria-label="New unsigned integer value" value={inputValue} onChange={e => setInputValue(e.target.value)} placeholder="new numeric value" />
           <button onClick={writeValue} style={{ marginLeft: 8 }}>Set Value</button>
         </div>
-        <div style={{ marginTop: 12, color: '#6b7280' }}>{status}</div>
+        <div role="status" style={{ marginTop: 12, color: '#6b7280' }}>{status}</div>
       </div>
     </div>
   )
